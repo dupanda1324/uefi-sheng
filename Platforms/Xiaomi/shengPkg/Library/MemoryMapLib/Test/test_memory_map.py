@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host qualification of ShengPrepareMemoryMap() R1 ("Kernel" 0xA8000000+256 MiB reclaim)."""
+"""Host qualification of ShengPrepareMemoryMap() for 8 GiB and 12 GiB sheng."""
 from pathlib import Path
 import ctypes
 import struct
@@ -9,8 +9,9 @@ import tempfile
 MM_DIR = Path(__file__).resolve().parent.parent
 
 
-def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True):
-    """Build a valid v17 FDT matching sheng 8 GiB layout."""
+def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end,
+              mpss_disabled=True, ddr_size=8):
+    """Build a valid v17 FDT matching the selected sheng DRAM layout."""
     strings = bytearray()
     str_off = {}
 
@@ -44,7 +45,8 @@ def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_en
 
     begin_node('memory')
     prop('device_type', b'memory\x00')
-    prop('ddr_size', struct.pack('>I', 8))
+    if ddr_size is not None:
+        prop('ddr_size', struct.pack('>I', ddr_size))
     reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
     prop('reg', reg)
     end_node()
@@ -295,12 +297,18 @@ int run_prepare_at(uint64_t fdt_addr, const void *fdt_bytes, size_t fdt_len,
     return ctypes.CDLL(str(lib))
 
 
-def run_case(lib, fdt_addr, fdt_blob):
+def run_case(lib, fdt_addr, fdt_blob, *, prepared=True):
     out = (Descriptor * 128)()
     cnt = ctypes.c_uint8(0)
     rc = lib.run_prepare_at(ctypes.c_uint64(fdt_addr), fdt_blob, len(fdt_blob), out, ctypes.byref(cnt))
-    assert rc == 1, f'ShengPrepareMemoryMap fell back to static map (rc={rc})'
-    return [out[i] for i in range(cnt.value)]
+    assert rc == int(prepared), f'unexpected map selection (rc={rc}, prepared={prepared})'
+    assert 0 < cnt.value < 128
+    descs = [out[i] for i in range(cnt.value)]
+    for d in descs:
+        if d.ResourceType == SYS_MEM and d.MemoryType == CONV:
+            assert d.Address + d.Length <= 0x8B9D00000 or d.Address >= 0x8B9F00000, (
+                f'{d.Name!r} exposes fault range: {d.Address:#x}..{d.Address+d.Length:#x}')
+    return descs
 
 
 def main():
@@ -318,6 +326,12 @@ def main():
         # FDT placed at 0x8F0000000 (above macOS __PAGEZERO, inside upper bank 0x880000000..0xA00000000).
         fdt_addr = 0x8F0000000
         fdt1 = build_fdt(mem, base_reserved, [], 0xAA000000, 0xAEB00000)
+        # A stock DT with an empty memory node, missing size or unsupported
+        # layout must never expose the observed abort address via fallback.
+        for ranges, size in [([(0, 0)], None), (mem, None), (mem, 16), (mem, 12)]:
+            fallback = run_case(lib, fdt_addr, build_fdt(
+                ranges, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=size), prepared=False)
+            assert any(d.Address == 0x880000000 and d.Length == 0x39D00000 for d in fallback)
         descs1 = run_case(lib, fdt_addr, fdt1)
         assert len(descs1) < 128, f'Descriptor overflow risk: {len(descs1)}'
 
@@ -351,6 +365,40 @@ def main():
         fdt_hits = [d for d in ram_descs if d.Address <= fdt_addr and d.Address + d.Length >= fdt_end]
         assert len(fdt_hits) == 1 and fdt_hits[0].MemoryType == RESERV and fdt_hits[0].HobOption == ADD_MEM, fdt_hits
 
+        # Case 1b: 12 GiB sheng /memory from the retail unit. The 8 GiB
+        # static map ends at 0xA00000000, so the final 4 GiB must be
+        # discovered from the live bank table.
+        mem12 = [
+            (0x80000000, 0x80000000),
+            (0x880000000, 0x39D00000),
+            (0x8B9F00000, 0x01E00000),
+            (0x8C0000000, 0x240000000),
+        ]
+        fdt12_addr = 0xAF0000000
+        fdt12 = build_fdt(mem12, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=12)
+        descs12 = run_case(lib, fdt12_addr, fdt12)
+        assert any(d.Address == 0x8B9F00000 and d.Length == 0x01E00000
+                   and d.MemoryType == CONV for d in descs12)
+        # Even an overbroad high-memory reg must not re-add the hole.
+        merged = [mem12[0], (0x880000000, 0x3BD00000), mem12[-1]]
+        run_case(lib, fdt12_addr, build_fdt(
+            merged, base_reserved, [], 0xAA000000, 0xAEB00000, ddr_size=12))
+        assert len(descs12) < 128, f'12 GiB descriptor overflow risk: {len(descs12)}'
+        ram12 = sorted([d for d in descs12 if d.Address >= 0x80000000], key=lambda d: d.Address)
+        for i in range(len(ram12)):
+            assert ram12[i].Address % 0x1000 == 0 and ram12[i].Length % 0x1000 == 0
+            if i > 0:
+                prev_end = ram12[i - 1].Address + ram12[i - 1].Length
+                assert prev_end <= ram12[i].Address, (
+                    f'12 GiB overlap: {ram12[i-1].Name} {hex(ram12[i-1].Address)}..{hex(prev_end)} vs '
+                    f'{ram12[i].Name} {hex(ram12[i].Address)}')
+        tail = [d for d in ram12 if d.MemoryType == CONV and d.Address < 0xB00000000
+                and d.Address + d.Length > 0xA00000000]
+        assert tail, '12 GiB DRAM above 0xA00000000 was not adopted'
+        fdt12_end = (fdt12_addr + len(fdt12) + 0xFFF) & ~0xFFF
+        fdt12_hits = [d for d in ram12 if d.Address <= fdt12_addr and d.Address + d.Length >= fdt12_end]
+        assert len(fdt12_hits) == 1 and fdt12_hits[0].MemoryType == RESERV and fdt12_hits[0].HobOption == ADD_MEM, fdt12_hits
+
         # Case 2: Extra ABL /reserved-memory and /memreserve/ inside 0xA8000000..0xB8000000 MUST stay Reserv
         extra_res = base_reserved + [('abl_extra@b0000000', [(0xB0000000, 0x01000000)], 'okay')]
         fdt2 = build_fdt(mem, extra_res, [(0xB4000000, 0x00800000)], 0xAA000000, 0xAEB00000)
@@ -360,7 +408,7 @@ def main():
             hits = [d for d in descs2 if d.Address <= guard_base and d.Address + d.Length >= guard_base + guard_len]
             assert len(hits) == 1 and hits[0].MemoryType == RESERV and hits[0].ResourceType == MEM_RES, hits
 
-        print(f'PASS: ShengPrepareMemoryMap R1 ("Kernel" 0xA8000000+256 MiB): count={len(descs1)}/128, '
+        print(f'PASS: ShengPrepareMemoryMap 8/12 GiB: counts={len(descs1)}/{len(descs12)}/128, '
               f'reclaimed={reclaimed_mib:.2f} MiB Conv, Inputs[0..1] + ABL reserved/memreserve + UEFI FD + GOP strictly preserved')
 
 
